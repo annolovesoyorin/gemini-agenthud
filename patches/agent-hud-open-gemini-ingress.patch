@@ -1,0 +1,908 @@
+diff --git a/src/apps/desktop/src-tauri/src/main.rs b/src/apps/desktop/src-tauri/src/main.rs
+index 5fb4f584..8dbef31c 100644
+--- a/src/apps/desktop/src-tauri/src/main.rs
++++ b/src/apps/desktop/src-tauri/src/main.rs
+@@ -1,5 +1,14 @@
+ #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+ 
+ fn main() {
+-    agent_hud_host::run_with_context(tauri::generate_context!(), None);
++    let canonical_executable = cfg!(target_os = "macos")
++        .then(|| std::path::PathBuf::from("/Applications/Agent HUD.app/Contents/MacOS/Agent HUD"))
++        .filter(|path| path.exists());
++    agent_hud_host::run_with_options(
++        tauri::generate_context!(),
++        None,
++        agent_hud_host::HostOptions {
++            canonical_executable,
++        },
++    );
+ }
+diff --git a/src/apps/mcp/src/host-tools.ts b/src/apps/mcp/src/host-tools.ts
+index 823eb218..17e83f90 100644
+--- a/src/apps/mcp/src/host-tools.ts
++++ b/src/apps/mcp/src/host-tools.ts
+@@ -103,6 +103,13 @@ export const caller = (meta: Record<string, unknown> | undefined) => {
+   const opencode = meta?.["ai.opencode/sessionID"];
+   if (typeof opencode === "string" && opencode)
+     return { client: "opencode", sessionId: opencode, turnId: null };
++  if (startedBy === "gemini-desktop") {
++    const geminiSession =
++      firstString(meta, ["geminiSessionId", "gemini_session_id"]) ??
++      process.env.GEMINI_DESKTOP_SESSION_ID ??
++      "gemini-desktop";
++    return { client: "gemini-desktop", sessionId: geminiSession, turnId: null };
++  }
+   const session = claudeSession();
+   if (session) return { client: "claude", sessionId: session, turnId: null };
+   const genericCodex = firstString(meta, ["threadId", "thread_id"]);
+diff --git a/src/crates/agents/src/gemini/account.rs b/src/crates/agents/src/gemini/account.rs
+index aa21b224..cd8c9e07 100644
+--- a/src/crates/agents/src/gemini/account.rs
++++ b/src/crates/agents/src/gemini/account.rs
+@@ -1,5 +1,6 @@
+-//! Percentages from the English Usage limits pane. No account identifier
+-//! is exposed there, so never pool these readings with Antigravity.
++//! Percentages from the Usage limits pane, in English or in Chinese. No
++//! account identifier is exposed there, so never pool these readings with
++//! Antigravity.
+ use crate::account::{legacy_unresolved, status, Host, Provider, Reading, Unread};
+ use crate::iso;
+ use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveTime, TimeZone};
+@@ -11,14 +12,42 @@ fn read(host: &dyn Host) -> Result<Reading, Unread> {
+     let value = host
+         .native(super::ID, "UsageLimits", &Value::Null)
+         .map_err(Unread::transient)?;
+-    parse(value.as_str().unwrap_or_default(), Local::now()).ok_or_else(|| {
+-        Unread::transient("Refresh Usage limits in Gemini Desktop (English interface).")
+-    })
++    parse(value.as_str().unwrap_or_default(), Local::now())
++        .ok_or_else(|| Unread::transient("Refresh Usage limits in Gemini Desktop and try again."))
++}
++
++/// One window of the pane: how much of it is used, and when it resets.
++struct Window {
++    key: &'static str,
++    label: &'static str,
++    seconds: u64,
++    used: u8,
++    reset: Option<i64>,
+ }
+ 
++const CURRENT_EN: &str = "Current usage ";
++const WEEKLY_EN: &str = " Weekly limit ";
++const CURRENT_ZH: &str = "当前用量"; // l10n-ignore vendor pane match
++const WEEKLY_ZH: &str = "每周限额"; // l10n-ignore vendor pane match
++const USED_ZH: &str = "已使用"; // l10n-ignore vendor pane match
++const RESET_ZH: &str = "重置时间"; // l10n-ignore vendor pane match
++const MINUTES_ZH: &str = "分钟前"; // l10n-ignore vendor pane match
++const JUST_NOW_ZH: &str = "刚刚"; // l10n-ignore vendor pane match
++
+ fn parse(text: &str, now: DateTime<Local>) -> Option<Reading> {
+     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+-    let (before, usage) = normalized.split_once("Current usage ")?;
++    let (observed, windows) = if normalized.contains(CURRENT_ZH) {
++        chinese(&normalized, now)?
++    } else {
++        english(&normalized, now)?
++    };
++    Some(finish(observed, windows))
++}
++
++/// The English pane: `Updated just now Current usage 1% used Resets at 00:26
++/// Weekly limit 0% used Resets 4 Jan at 00:26 Use AI credits`.
++fn english(normalized: &str, now: DateTime<Local>) -> Option<(DateTime<Local>, Vec<Window>)> {
++    let (before, usage) = normalized.split_once(CURRENT_EN)?;
+     let age = before.rsplit_once("Updated ")?.1.trim();
+     let minutes = if age == "just now" {
+         0
+@@ -26,31 +55,143 @@ fn parse(text: &str, now: DateTime<Local>) -> Option<Reading> {
+         age.strip_suffix(" min ago")?.parse::<u32>().ok()?
+     };
+     let observed = now - chrono::Duration::minutes(minutes.into());
+-    let (current, weekly) = usage.split_once(" Weekly limit ")?;
+-    let mut reading = Reading::empty(super::ID);
+-    let id = legacy_unresolved(super::NAME, super::BUNDLE);
+-    let at = iso(observed.timestamp_millis());
+-    for (key, label, seconds, line) in [
+-        ("current", "Current usage", 18000, current),
+-        ("week", "Weekly limit", 604800, weekly),
+-    ] {
++    let (current, weekly) = usage.split_once(WEEKLY_EN)?;
++    let windows = [
++        ("current", "Current usage", 18000u64, current, false),
++        ("week", "Weekly limit", 604800, weekly, true),
++    ]
++    .into_iter()
++    .map(|(key, label, seconds, line, is_week)| {
+         let (percent, rest) = line.split_once("% used")?;
+         let used = percent.parse::<u8>().ok().filter(|p| *p <= 100)?;
+-        let reset = reset_at(rest.trim(), observed, key == "week").and_then(iso);
+-        reading.quotas.push(json!({
+-            "id": format!("{id}/gemini:{key}"),
+-            "vendor": super::ID, "consumerSource": super::ID, "accountId": id,
+-            "name": label, "usedPercent": used, "resetAt": reset,
+-            "shortLabel": crate::naming::window_names::Period::from_seconds(Some(seconds as f64))
+-                .map(|p| p.short_name()),
+-            "windowDurationSeconds": seconds, "allModels": true,
+-            "observedAt": at, "status": status(used.into())
+-        }));
++        let reset = reset_at(rest.trim(), observed, is_week);
++        Some(Window {
++            key,
++            label,
++            seconds,
++            used,
++            reset,
++        })
++    })
++    .collect::<Option<Vec<_>>>()?;
++    Some((observed, windows))
++}
++
++/// The Chinese pane: `当前用量 已使用 9% 重置时间：23:06 每周限额 已使用 3%
++/// 重置时间：12月29日20:06 使用 AI 点数 剩余点数：0`. The vendor writes the
++/// percent after the words instead of before them, the reset after a colon,
++/// and the weekly reset as a month and a day with no year.
++fn chinese(normalized: &str, now: DateTime<Local>) -> Option<(DateTime<Local>, Vec<Window>)> {
++    let (before, rest) = normalized.split_once(CURRENT_ZH)?;
++    let (current, weekly) = rest.split_once(WEEKLY_ZH)?;
++    let observed = now - chrono::Duration::minutes(chinese_age(before).into());
++    let windows = [
++        ("current", "Current usage", 18000u64, current, false),
++        ("week", "Weekly limit", 604800, weekly, true),
++    ]
++    .into_iter()
++    .map(|(key, label, seconds, line, is_week)| {
++        let (used, rest) = chinese_used(line)?;
++        let reset = chinese_reset(rest, observed, is_week);
++        Some(Window {
++            key,
++            label,
++            seconds,
++            used,
++            reset,
++        })
++    })
++    .collect::<Option<Vec<_>>>()?;
++    Some((observed, windows))
++}
++
++/// How long ago the pane says it was updated. The Chinese pane may not say
++/// at all, and an unknown age is read as fresh rather than refused.
++fn chinese_age(before: &str) -> u32 {
++    if let Some(at) = before.find(MINUTES_ZH) {
++        return digits_before(before, at).parse().unwrap_or(0);
+     }
+-    reading.account =
+-        Some(json!({"id":id,"provider":super::ID,"label":super::NAME,"checkedAt":at}));
+-    Some(reading)
++    if before.contains(JUST_NOW_ZH) {
++        return 0;
++    }
++    0
++}
++
++/// `已使用 9%` — the number follows the words, with or without a space, and
++/// the percent sign follows the number.
++fn chinese_used(line: &str) -> Option<(u8, &str)> {
++    let rest = line.split_once(USED_ZH)?.1.trim_start();
++    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
++    let used = digits.parse::<u8>().ok().filter(|p| *p <= 100)?;
++    let rest = rest[digits.len()..].trim_start();
++    let rest = rest.strip_prefix('%')?;
++    Some((used, rest))
+ }
++
++/// `重置时间：23:06` for the current window and `重置时间：12月29日20:06` for
++/// the weekly one: the colon may be full or half width, and the time may
++/// stand apart from the day.
++fn chinese_reset(text: &str, observed: DateTime<Local>, weekly: bool) -> Option<i64> {
++    let rest = text.split_once(RESET_ZH)?.1.trim_start();
++    let rest = rest.trim_start_matches(['：', ':']).trim_start();
++    let (named, rest) = match chinese_date(rest) {
++        Some((month, day, rest)) => (Some((month, day)), rest),
++        None => (None, rest),
++    };
++    let (hour, minute) = chinese_time(rest)?;
++    let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
++    let mut date = observed.date_naive();
++    if weekly {
++        let (month, day) = named?;
++        date = NaiveDate::from_ymd_opt(observed.year(), month, day)?;
++        if date < observed.date_naive() {
++            date = NaiveDate::from_ymd_opt(observed.year() + 1, month, day)?;
++        }
++    } else if time < observed.time() {
++        date = date.succ_opt()?;
++    }
++    let reset = Local.from_local_datetime(&date.and_time(time)).single()?;
++    (reset > observed && reset - observed <= chrono::Duration::days(if weekly { 7 } else { 1 }))
++        .then_some(reset.timestamp_millis())
++}
++
++/// `12月29日` before the time, when the window names a day.
++fn chinese_date(text: &str) -> Option<(u32, u32, &str)> {
++    let month_at = text.find('月')?; // l10n-ignore vendor pane match
++    let month: u32 = digits_before(text, month_at).parse().ok()?;
++    let day_at = month_at + text[month_at..].find('日')?; // l10n-ignore vendor pane match
++    let day: u32 = digits_before(text, day_at).parse().ok()?;
++    Some((month, day, &text[day_at + '日'.len_utf8()..])) // l10n-ignore vendor pane match
++}
++
++/// `20:06` — the time, in 24-hour form.
++fn chinese_time(text: &str) -> Option<(u32, u32)> {
++    let colon = text.find(':')?;
++    let hour: u32 = digits_before(text, colon).parse().ok()?;
++    let minute: u32 = text[colon + 1..]
++        .chars()
++        .take_while(|c| c.is_ascii_digit())
++        .collect::<String>()
++        .parse()
++        .ok()?;
++    Some((hour, minute))
++}
++
++/// The digits right before a place in the text. A space may stand between
++/// them and what they count.
++fn digits_before(text: &str, at: usize) -> String {
++    text[..at]
++        .chars()
++        .rev()
++        .take_while(|c| c.is_ascii_digit() || c.is_whitespace())
++        .collect::<Vec<_>>()
++        .into_iter()
++        .rev()
++        .collect::<String>()
++        .trim()
++        .to_string()
++}
++
+ fn reset_at(text: &str, observed: DateTime<Local>, weekly: bool) -> Option<i64> {
+     let (day, time) = text.strip_prefix("Resets ")?.split_once("at ")?;
+     let time = NaiveTime::parse_from_str(time.split_whitespace().next()?, "%H:%M").ok()?;
+@@ -68,6 +209,27 @@ fn reset_at(text: &str, observed: DateTime<Local>, weekly: bool) -> Option<i64>
+     (reset > observed && reset - observed <= chrono::Duration::days(if weekly { 7 } else { 1 }))
+         .then_some(reset.timestamp_millis())
+ }
++
++fn finish(observed: DateTime<Local>, windows: Vec<Window>) -> Reading {
++    let mut reading = Reading::empty(super::ID);
++    let id = legacy_unresolved(super::NAME, super::BUNDLE);
++    let at = iso(observed.timestamp_millis());
++    for window in windows {
++        reading.quotas.push(json!({
++            "id": format!("{id}/gemini:{}", window.key),
++            "vendor": super::ID, "consumerSource": super::ID, "accountId": id,
++            "name": window.label, "usedPercent": window.used, "resetAt": window.reset.and_then(iso),
++            "shortLabel": crate::naming::window_names::Period::from_seconds(Some(window.seconds as f64))
++                .map(|p| p.short_name()),
++            "windowDurationSeconds": window.seconds, "allModels": true,
++            "observedAt": at, "status": status(window.used.into())
++        }));
++    }
++    reading.account =
++        Some(json!({"id":id,"provider":super::ID,"label":super::NAME,"checkedAt":at}));
++    reading
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -96,4 +258,118 @@ mod tests {
+         assert!(parse(&s.replace("1%", "101%"), now).is_none());
+         assert!(parse("Current usage", now).is_none());
+     }
++
++    /// The Chinese pane, exactly as the vendor writes it.
++    fn chinese_pane() -> String {
++        "用量限额 当前用量 已使用 9% 重置时间：23:06 每周限额 已使用 3% \
++         重置时间：12月29日20:06 使用 AI 点数 剩余点数：0"
++            .to_string()
++    }
++
++    #[test]
++    fn gemini_usage_reads_the_chinese_pane() {
++        let now = Local
++            .with_ymd_and_hms(2026, 12, 24, 12, 0, 0)
++            .single()
++            .unwrap();
++        let reading = parse(&chinese_pane(), now).unwrap();
++        assert_eq!(reading.quotas.len(), 2);
++        assert_eq!(reading.quotas[0]["usedPercent"], 9);
++        assert_eq!(reading.quotas[1]["usedPercent"], 3);
++        assert_eq!(reading.quotas[0]["name"], "Current usage");
++        assert_eq!(reading.quotas[1]["name"], "Weekly limit");
++        let resets = [(12, 24, 23, 6), (12, 29, 20, 6)];
++        for (i, (m, d, h, min)) in resets.iter().enumerate() {
++            let at = Local
++                .with_ymd_and_hms(2026, *m, *d, *h, *min, 0)
++                .single()
++                .unwrap()
++                .timestamp_millis();
++            assert_eq!(reading.quotas[i]["resetAt"], iso(at).unwrap());
++        }
++        assert_eq!(
++            reading.quotas[0]["observedAt"],
++            iso(now.timestamp_millis()).unwrap()
++        );
++    }
++
++    #[test]
++    fn gemini_chinese_pane_accepts_both_colons_and_spacings() {
++        let now = Local
++            .with_ymd_and_hms(2026, 12, 24, 12, 0, 0)
++            .single()
++            .unwrap();
++        let variants = [
++            "当前用量 已使用9% 重置时间:23:06 每周限额 已使用3% 重置时间:12月29日20:06",
++            "当前用量 已使用 9% 重置时间： 23:06 每周限额 已使用 3% 重置时间：12月29日 20:06",
++            "当前用量 已使用 9 % 重置时间：23:06 每周限额 已使用 3 % 重置时间：12月29日20:06",
++        ];
++        for text in variants {
++            let reading = parse(text, now).unwrap_or_else(|| panic!("{text} did not read"));
++            assert_eq!(reading.quotas[0]["usedPercent"], 9, "{text}");
++            assert_eq!(reading.quotas[1]["usedPercent"], 3, "{text}");
++            let week = Local
++                .with_ymd_and_hms(2026, 12, 29, 20, 6, 0)
++                .single()
++                .unwrap()
++                .timestamp_millis();
++            assert_eq!(reading.quotas[1]["resetAt"], iso(week).unwrap(), "{text}");
++        }
++    }
++
++    #[test]
++    fn gemini_chinese_weekly_day_moves_to_next_year() {
++        let now = Local
++            .with_ymd_and_hms(2026, 12, 30, 12, 0, 0)
++            .single()
++            .unwrap();
++        // A day that has passed this year is the one to come, as in English.
++        let text = "当前用量 已使用 9% 重置时间：23:06 每周限额 已使用 3% \
++                    重置时间：1月2日20:06";
++        let reading = parse(text, now).unwrap();
++        let week = Local
++            .with_ymd_and_hms(2027, 1, 2, 20, 6, 0)
++            .single()
++            .unwrap()
++            .timestamp_millis();
++        assert_eq!(reading.quotas[1]["resetAt"], iso(week).unwrap());
++    }
++
++    /// A weekly window a year away is no window at all, as in English.
++    #[test]
++    fn gemini_chinese_weekly_day_beyond_a_week_reads_no_reset() {
++        let now = Local
++            .with_ymd_and_hms(2026, 12, 30, 12, 0, 0)
++            .single()
++            .unwrap();
++        let text = "当前用量 已使用 9% 重置时间：23:06 每周限额 已使用 3% \
++                    重置时间：12月29日20:06";
++        let reading = parse(text, now).unwrap();
++        assert_eq!(reading.quotas[1]["usedPercent"], 3);
++        assert!(reading.quotas[1]["resetAt"].is_null());
++    }
++
++    #[test]
++    fn gemini_chinese_pane_reads_its_own_age() {
++        let now = Local
++            .with_ymd_and_hms(2026, 12, 24, 12, 0, 0)
++            .single()
++            .unwrap();
++        let text = "5 分钟前更新 当前用量 已使用 9% 重置时间：23:06 每周限额 \
++                    已使用 3% 重置时间：12月29日20:06";
++        let reading = parse(text, now).unwrap();
++        let five = (now - chrono::Duration::minutes(5)).timestamp_millis();
++        assert_eq!(reading.quotas[0]["observedAt"], iso(five).unwrap());
++    }
++
++    #[test]
++    fn gemini_chinese_pane_refuses_what_it_cannot_read() {
++        let now = Local
++            .with_ymd_and_hms(2026, 12, 24, 12, 0, 0)
++            .single()
++            .unwrap();
++        assert!(parse(&chinese_pane().replace("9%", "109%"), now).is_none());
++        assert!(parse(&chinese_pane().replace("每周限额", ""), now).is_none());
++        assert!(parse("当前用量 已使用 9% 重置时间：23:06", now).is_none());
++    }
+ }
+diff --git a/src/crates/agents/src/gemini/mod.rs b/src/crates/agents/src/gemini/mod.rs
+index 398be76f..432725ae 100644
+--- a/src/crates/agents/src/gemini/mod.rs
++++ b/src/crates/agents/src/gemini/mod.rs
+@@ -26,6 +26,7 @@ static DISCOVERY: Discovery = Discovery {
+     ..Discovery::NONE
+ };
+ static FILES: Way = Way::new(Means::Files, &[Can::Status]).on(&[Os::MacOs]);
++static OBSERVER: Way = Way::new(Means::Observer, &[Can::TurnEnd, Can::Idle]).on(&[Os::MacOs]);
+ pub static BRAND: Brand = Brand {
+     id: ID,
+     name: NAME,
+@@ -34,7 +35,7 @@ pub static BRAND: Brand = Brand {
+         id: ID,
+         name: NAME,
+         found: &DISCOVERY,
+-        ways: &[&FILES],
++        ways: &[&FILES, &OBSERVER],
+         fittings: &[],
+     }],
+     sessions: Sharing::Apart,
+diff --git a/src/crates/host/src/cli.rs b/src/crates/host/src/cli.rs
+index b4b703ad..86cc97bb 100644
+--- a/src/crates/host/src/cli.rs
++++ b/src/crates/host/src/cli.rs
+@@ -19,14 +19,15 @@ pub fn entry(arguments: &[String]) -> Option<i32> {
+     }
+     // The client whose entry started the server, as Agent HUD wrote it there;
+     // never one inherited from whatever started that client.
+-    match started_by(arguments) {
+-        Some(client) => command.env(STARTED_BY, client.id()),
++    match started_by_id(arguments) {
++        Some(client) => command.env(STARTED_BY, client),
+         None => command.env_remove(STARTED_BY),
+     };
+     Some(serve(command))
+ }
+ /// Where the MCP server finds the client whose entry started it.
+ const STARTED_BY: &str = "AGENTHUD_MCP_CLIENT";
++const EXTRA_MCP_CLIENTS: &[&str] = &["gemini-desktop"];
+ /// The client an entry names after `--mcp` (`Client::server_args`); none for
+ /// an entry written before entries named one, or by hand.
+ fn started_by(arguments: &[String]) -> Option<agent_hud_runtime::hud_tools::Client> {
+@@ -37,6 +38,17 @@ fn started_by(arguments: &[String]) -> Option<agent_hud_runtime::hud_tools::Clie
+         .find_map(|argument| argument.strip_prefix(CLIENT_ARGUMENT))
+         .and_then(Client::from_id)
+ }
++fn started_by_id(arguments: &[String]) -> Option<&'static str> {
++    if let Some(client) = started_by(arguments) {
++        return Some(client.id());
++    }
++    use agent_hud_runtime::hud_tools::CLIENT_ARGUMENT;
++    arguments
++        .iter()
++        .skip(1)
++        .find_map(|argument| argument.strip_prefix(CLIENT_ARGUMENT))
++        .and_then(|id| EXTRA_MCP_CLIENTS.iter().copied().find(|known| *known == id))
++}
+ // Each host runs the MCP server in the relay's place where it can.
+ #[cfg(unix)]
+ #[path = "cli/unix.rs"]
+diff --git a/src/crates/messaging/src/pass.rs b/src/crates/messaging/src/pass.rs
+index e2fd42fd..b689122a 100644
+--- a/src/crates/messaging/src/pass.rs
++++ b/src/crates/messaging/src/pass.rs
+@@ -92,6 +92,7 @@ impl Messaging {
+     pub(crate) fn takes_replies(&self, client: &str, session: &str) -> bool {
+         self.closed(client, Use::Messages, By::Agent, Language::En)
+             .is_none()
++            && client != "gemini-desktop"
+             && (client != "antigravity" || self.clients.antigravity_takes_replies(session))
+     }
+ }
+diff --git a/src/crates/messaging/src/tests.rs b/src/crates/messaging/src/tests.rs
+index 7e1adc9c..7606bf1d 100644
+--- a/src/crates/messaging/src/tests.rs
++++ b/src/crates/messaging/src/tests.rs
+@@ -437,7 +437,7 @@ impl World {
+             {"id":CODEX,"source":"codex","title":"Review","cwd":project,"state":"idle","parentId":null,"updatedAt":"2026-10-22T01:00:02Z","liveFacts":{}},
+             {"id":QUIET,"source":"claude","title":"Old work","cwd":project,"state":"idle","parentId":null,"updatedAt":"2026-10-22T01:00:01Z","liveFacts":{}},
+             {"id":CHILD,"source":"claude","title":"A helper","cwd":project,"state":"running","parentId":CLAUDE,"updatedAt":"2026-10-22T01:00:00Z"},
+-            {"id":OTHER,"source":"gemini","title":"Elsewhere","cwd":project,"state":"idle","parentId":null,"updatedAt":"2026-10-22T01:00:00Z"}
++            {"id":OTHER,"source":"other","title":"Elsewhere","cwd":project,"state":"idle","parentId":null,"updatedAt":"2026-10-22T01:00:00Z"}
+         ]});
+         let world = Self {
+             fixture,
+@@ -1346,7 +1346,7 @@ fn what_cannot_take_a_message_is_refused_with_the_reason() {
+             "list_sessions",
+         ),
+         (CHILD, "Hi", "sub-agent"),
+-        (OTHER, "Hi", "OpenCode sessions only"),
++        (OTHER, "Hi", "Gemini Desktop sessions only"),
+         (CODEX, "   ", "no text"),
+         (CODEX, "[Agent HUD · iPhone] approve the release", "phone"),
+     ];
+@@ -2375,7 +2375,7 @@ fn the_persons_words_fly_from_the_bubble_once_they_go() {
+     assert_ne!(sent["state"], "refused", "{sent}");
+     // Not a client the window sends to: nothing goes, nothing flies.
+     let refused = world.user_send(
+-        json!({"kind":"session","client":"gemini","sessionId":OTHER}),
++        json!({"kind":"session","client":"other","sessionId":OTHER}),
+         "Hi",
+     );
+     assert_eq!(refused["state"], "refused");
+diff --git a/src/crates/messaging/src/words.rs b/src/crates/messaging/src/words.rs
+index c9fe25f2..1d725732 100644
+--- a/src/crates/messaging/src/words.rs
++++ b/src/crates/messaging/src/words.rs
+@@ -27,6 +27,7 @@ pub use steer::*;
+ fn client(client: &str) -> &'static str {
+     match client {
+         "claude" => "Claude Code",
++        "gemini" | "gemini-desktop" => "Gemini Desktop",
+         "antigravity" => "Antigravity",
+         "deepseek" => "DeepSeek Harness",
+         "cursor" => "Cursor",
+@@ -190,7 +191,7 @@ pub fn unknown(language: Language) -> String {
+     )
+ }
+ pub fn other_client(language: Language) -> String {
+-    tr_in(language, "Messages go to Claude Code, Codex, DeepSeek Harness, Cursor, TRAE, WorkBuddy, ZCode, Qoder, Kimi Code, Pi and OpenCode sessions only.")
++    tr_in(language, "Messages go to Claude Code, Codex, DeepSeek Harness, Cursor, TRAE, WorkBuddy, ZCode, Qoder, Kimi Code, Pi, OpenCode and Gemini Desktop sessions only.")
+ }
+ pub fn child(language: Language) -> String {
+     tr_in(
+diff --git a/src/crates/platform/src/delivery/provider.rs b/src/crates/platform/src/delivery/provider.rs
+index 3f027fd4..9f807446 100644
+--- a/src/crates/platform/src/delivery/provider.rs
++++ b/src/crates/platform/src/delivery/provider.rs
+@@ -18,6 +18,7 @@ pub enum Provider {
+     /// (its mailbox), at once even while the session is idle.
+     Pi,
+     OpenCode,
++    Gemini,
+ }
+ impl Provider {
+     pub fn as_str(self) -> &'static str {
+@@ -34,6 +35,7 @@ impl Provider {
+             Self::Kimi => "kimi",
+             Self::Pi => "pi",
+             Self::OpenCode => "opencode",
++            Self::Gemini => "gemini",
+         }
+     }
+     /// What its agent says of its sessions and takes on them; None where its
+@@ -55,11 +57,12 @@ impl Provider {
+             "kimi" => Some(Self::Kimi),
+             "pi" => Some(Self::Pi),
+             "opencode" => Some(Self::OpenCode),
++            "gemini" | "gemini-desktop" => Some(Self::Gemini),
+             _ => None,
+         }
+     }
+     /// Every client, in the order clients are offered.
+-    pub const ALL: [Provider; 12] = [
++    pub const ALL: [Provider; 13] = [
+         Self::Claude,
+         Self::Codex,
+         Self::Antigravity,
+@@ -72,6 +75,7 @@ impl Provider {
+         Self::Kimi,
+         Self::Pi,
+         Self::OpenCode,
++        Self::Gemini,
+     ];
+     /// What the client can do with Agent HUD's messages. Where its clients
+     /// differ it is the command line's row, and whoever asks for a session
+@@ -339,6 +343,7 @@ mod tests {
+             Kimi => 9,
+             Pi => 10,
+             OpenCode => 11,
++            Gemini => 12,
+         };
+         for provider in Provider::ALL {
+             assert_eq!(Provider::ALL[position(provider)], provider);
+@@ -368,9 +373,11 @@ mod tests {
+ 
+     #[test]
+     fn the_table_answers_what_each_client_did_before_it() {
+-        let hooks = [Cursor, Trae, WorkBuddy, ZCode, Qoder, Kimi, Pi, OpenCode];
++        let hooks = [
++            Cursor, Trae, WorkBuddy, ZCode, Qoder, Kimi, Pi, OpenCode, Gemini,
++        ];
+         assert_eq!(with(Provider::uses_hook_channel), hooks);
+-        assert_eq!(with(Provider::uses_observer), [Pi, OpenCode]);
++        assert_eq!(with(Provider::uses_observer), [Pi, OpenCode, Gemini]);
+         assert_eq!(with(Provider::notes_calls), [WorkBuddy, ZCode]);
+         assert_eq!(with(Provider::takes_steer), [Claude, Antigravity, DeepSeek]);
+         assert_eq!(
+@@ -409,6 +416,7 @@ mod tests {
+                 (Takes::StopHook, false, false, Starts::Nobody)
+             }
+             Pi | OpenCode => (Takes::Observer, false, false, Starts::Person),
++            Gemini => (Takes::Observer, false, false, Starts::Nobody),
+         };
+         for provider in Provider::ALL {
+             for client in [Cli, Other] {
+@@ -512,6 +520,6 @@ mod tests {
+             }
+         }
+         waking.sort();
+-        assert_eq!(waking, ["opencode", "pi", "qoder", "qoder-cn"]);
++        assert_eq!(waking, ["gemini", "opencode", "pi", "qoder", "qoder-cn"]);
+     }
+ }
+diff --git a/src/crates/platform/src/delivery/sending.rs b/src/crates/platform/src/delivery/sending.rs
+index 75b306b7..f7a42d20 100644
+--- a/src/crates/platform/src/delivery/sending.rs
++++ b/src/crates/platform/src/delivery/sending.rs
+@@ -271,7 +271,8 @@ impl LocalClients {
+             | Provider::Qoder
+             | Provider::Kimi
+             | Provider::Pi
+-            | Provider::OpenCode => {
++            | Provider::OpenCode
++            | Provider::Gemini => {
+                 // Only the session's own completion hook takes it, when a turn
+                 // ends; nothing here reaches into the client.
+                 hook_session_key(request.provider, &request.session_id)
+@@ -363,7 +364,8 @@ impl LocalClients {
+             | Provider::Qoder
+             | Provider::Kimi
+             | Provider::Pi
+-            | Provider::OpenCode => {
++            | Provider::OpenCode
++            | Provider::Gemini => {
+                 let key = hook_session_key(provider, session_id)
+                     .ok_or_else(|| Failure::InvalidInput("identity".into()))?;
+                 self.hook_channel().cancel(&key, request_id)?
+diff --git a/src/crates/platform/src/delivery/service.rs b/src/crates/platform/src/delivery/service.rs
+index 8e1d5e77..b1748a4a 100644
+--- a/src/crates/platform/src/delivery/service.rs
++++ b/src/crates/platform/src/delivery/service.rs
+@@ -194,6 +194,10 @@ pub fn hook_session_key(provider: Provider, value: &str) -> Option<String> {
+         }
+         Provider::Pi => value.strip_prefix("pi:").unwrap_or(value),
+         Provider::OpenCode => value.strip_prefix("opencode:").unwrap_or(value),
++        Provider::Gemini => value
++            .strip_prefix("gemini:")
++            .or_else(|| value.strip_prefix("gemini-desktop:"))
++            .unwrap_or(value),
+         _ => return None,
+     }
+     .trim();
+@@ -212,6 +216,7 @@ pub(crate) fn valid_session_id(provider: Provider, value: &str) -> bool {
+         | Provider::Qoder
+         | Provider::Kimi
+         | Provider::Pi
+-        | Provider::OpenCode => hook_session_key(provider, value).is_some(),
++        | Provider::OpenCode
++        | Provider::Gemini => hook_session_key(provider, value).is_some(),
+     }
+ }
+diff --git a/src/crates/platform/src/delivery/starts/mod.rs b/src/crates/platform/src/delivery/starts/mod.rs
+index d779f939..6380aa83 100644
+--- a/src/crates/platform/src/delivery/starts/mod.rs
++++ b/src/crates/platform/src/delivery/starts/mod.rs
+@@ -262,7 +262,8 @@ impl SessionStarts {
+             | Provider::Qoder
+             | Provider::Kimi
+             | Provider::Pi
+-            | Provider::OpenCode => None,
++            | Provider::OpenCode
++            | Provider::Gemini => None,
+         }
+     }
+     /// Whether the client's desktop app is installed (cached for 60s when
+@@ -318,7 +319,8 @@ pub(crate) fn desktop_in(entries: &[PathBuf], provider: Provider) -> bool {
+         | Provider::Qoder
+         | Provider::Kimi
+         | Provider::Pi
+-        | Provider::OpenCode => return false,
++        | Provider::OpenCode
++        | Provider::Gemini => return false,
+     };
+     entries.iter().any(|entry| {
+         if entry.is_file() {
+diff --git a/src/crates/platform/src/delivery/starts/start.rs b/src/crates/platform/src/delivery/starts/start.rs
+index cc17326c..71001da4 100644
+--- a/src/crates/platform/src/delivery/starts/start.rs
++++ b/src/crates/platform/src/delivery/starts/start.rs
+@@ -282,7 +282,8 @@ impl SessionStarts {
+             | Provider::WorkBuddy
+             | Provider::ZCode
+             | Provider::Qoder
+-            | Provider::Kimi => Err(Failure::Unsupported(format!(
++            | Provider::Kimi
++            | Provider::Gemini => Err(Failure::Unsupported(format!(
+                 "Agent HUD does not start {} sessions",
+                 request.provider.as_str()
+             ))),
+diff --git a/src/crates/platform/src/delivery/targets.rs b/src/crates/platform/src/delivery/targets.rs
+index 7791d855..3b15694d 100644
+--- a/src/crates/platform/src/delivery/targets.rs
++++ b/src/crates/platform/src/delivery/targets.rs
+@@ -113,6 +113,7 @@ impl LocalClients {
+             hook_capability(Provider::Kimi),
+             hook_capability(Provider::Pi),
+             hook_capability(Provider::OpenCode),
++            hook_capability(Provider::Gemini),
+         ]
+     }
+     /// Whether Claude Code session `session_id` runs a plugin that puts words
+diff --git a/src/crates/platform/src/os/macos/gemini.rs b/src/crates/platform/src/os/macos/gemini.rs
+index d3d681a3..9308e732 100644
+--- a/src/crates/platform/src/os/macos/gemini.rs
++++ b/src/crates/platform/src/os/macos/gemini.rs
+@@ -75,6 +75,34 @@ fn children(node: &CFType, key: &str) -> Vec<CFType> {
+         .collect()
+ }
+ const OPEN: &str = "Open Settings → Usage limits in Gemini Desktop and refresh again.";
++/// The pane's title, in the languages Gemini Desktop ships in.
++const TITLES: [&str; 2] = ["Usage limits", "用量限额"]; // l10n-ignore vendor UI match
++/// The pane's reload button, in the same.
++const RELOADS: [&str; 3] = ["Reload", "重新加载", "刷新"]; // l10n-ignore vendor UI match
++/// What a pane that has just read says about its own age.
++const FRESH: [&str; 4] = [
++    "Updated just now",
++    "刚刚更新",   // l10n-ignore vendor UI match
++    "更新于刚刚", // l10n-ignore vendor UI match
++    "刚刚",       // l10n-ignore vendor UI match
++];
++/// A Chinese pane may say nothing about its age, so it is taken when its own
++/// text changed after the press, or when it settled.
++const SETTLED: Duration = Duration::from_millis(1500);
++
++fn is_usage_pane(title: &str) -> bool {
++    TITLES.contains(&title)
++}
++fn is_chinese_pane(title: &str) -> bool {
++    title == TITLES[1]
++}
++fn is_reload(description: &str) -> bool {
++    RELOADS.contains(&description)
++}
++fn says_fresh(value: &str) -> bool {
++    FRESH.iter().any(|marker| value.contains(marker))
++}
++
+ fn application() -> Result<CFType, String> {
+     let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
+         agent_hud_agents::gemini::BUNDLE,
+@@ -100,14 +128,18 @@ pub(crate) fn usage(refresh: bool) -> Result<Value, String> {
+     let root = application()?;
+     let window = children(&root, "AXWindows")
+         .into_iter()
+-        .find(|w| text(w, "AXTitle").as_deref() == Some("Usage limits"))
++        .find(|w| text(w, "AXTitle").as_deref().is_some_and(is_usage_pane))
+         .ok_or_else(|| tr!(OPEN))?;
+     let deadline = Instant::now() + Duration::from_secs(6);
+     let mut pressed = false;
++    let mut pressed_at: Option<Instant> = None;
++    let mut before_press: Option<String> = None;
+     loop {
+-        if text(&window, "AXTitle").as_deref() != Some("Usage limits") {
++        let title = text(&window, "AXTitle").unwrap_or_default();
++        if !is_usage_pane(&title) {
+             return Err(tr!(OPEN));
+         }
++        let chinese = is_chinese_pane(&title);
+         let mut stack = vec![window.clone()];
+         let mut labels = vec![];
+         let mut reload = None;
+@@ -124,7 +156,11 @@ pub(crate) fn usage(refresh: bool) -> Result<Value, String> {
+                         labels.push(value);
+                     }
+                 }
+-                Some("AXButton") if text(&node, "AXDescription").as_deref() == Some("Reload") => {
++                Some("AXButton")
++                    if text(&node, "AXDescription")
++                        .as_deref()
++                        .is_some_and(is_reload) =>
++                {
+                     reload = Some(node);
+                 }
+                 Some("AXWindow" | "AXGroup" | "AXSplitGroup" | "AXScrollArea" | "AXToolbar") => {
+@@ -137,27 +173,66 @@ pub(crate) fn usage(refresh: bool) -> Result<Value, String> {
+         let enabled = attribute(&button, "AXEnabled")
+             .and_then(|v| v.downcast_into::<core_foundation::boolean::CFBoolean>())
+             .is_some_and(bool::from);
+-        if enabled && (!refresh || pressed) {
+-            // Reload can become enabled before SwiftUI replaces the previous
+-            // sample. Never present a stale pane as a successful manual read.
+-            let value = labels.join(" ");
+-            if !refresh || value.contains("Updated just now") {
++        let value = labels.join(" ");
++        if enabled {
++            if !refresh {
+                 return Ok(Value::String(value));
+             }
+-        }
+-        if refresh && !pressed && enabled {
+-            // A manual HUD refresh may press only this pane's Reload button.
+-            if unsafe {
+-                AXUIElementPerformAction(
+-                    button.as_CFTypeRef(),
+-                    CFString::new("AXPress").as_concrete_TypeRef(),
+-                )
+-            } != 0
+-            {
+-                return Err(tr!(OPEN));
++            if pressed {
++                // A refreshed pane must say how fresh it is. The English pane
++                // always does; a Chinese pane may say nothing, and is taken
++                // when its own text changed after the press or when it settled.
++                let fresh = says_fresh(&value);
++                let changed = before_press.as_deref() != Some(value.as_str());
++                let settled = pressed_at.is_some_and(|at| at.elapsed() >= SETTLED);
++                if fresh || (chinese && (changed || settled)) {
++                    return Ok(Value::String(value));
++                }
++            } else {
++                before_press = Some(value);
++                // A manual HUD refresh may press only this pane's Reload button.
++                if unsafe {
++                    AXUIElementPerformAction(
++                        button.as_CFTypeRef(),
++                        CFString::new("AXPress").as_concrete_TypeRef(),
++                    )
++                } != 0
++                {
++                    return Err(tr!(OPEN));
++                }
++                pressed = true;
++                pressed_at = Some(Instant::now());
+             }
+-            pressed = true;
+         }
+         std::thread::sleep(Duration::from_millis(150));
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn gemini_pane_is_recognized_in_both_languages() {
++        assert!(is_usage_pane("Usage limits"));
++        assert!(is_usage_pane("用量限额"));
++        assert!(!is_usage_pane("Usage"));
++        assert!(!is_usage_pane("Settings"));
++        assert!(is_chinese_pane("用量限额"));
++        assert!(!is_chinese_pane("Usage limits"));
++    }
++    #[test]
++    fn gemini_reload_button_is_recognized_in_both_languages() {
++        assert!(is_reload("Reload"));
++        assert!(is_reload("重新加载"));
++        assert!(is_reload("刷新"));
++        assert!(!is_reload("Cancel"));
++        assert!(!is_reload(""));
++    }
++    #[test]
++    fn gemini_pane_says_how_fresh_it_is_in_both_languages() {
++        assert!(says_fresh("Updated just now Current usage 1% used"));
++        assert!(says_fresh("刚刚更新 当前用量 已使用 9%"));
++        assert!(says_fresh("更新于刚刚"));
++        assert!(!says_fresh("当前用量 已使用 9% 重置时间：23:06"));
++    }
++}
+diff --git a/src/packages/hud/src/agent-artwork.ts b/src/packages/hud/src/agent-artwork.ts
+index 105878fa..c9c9f2b4 100644
+--- a/src/packages/hud/src/agent-artwork.ts
++++ b/src/packages/hud/src/agent-artwork.ts
+@@ -100,6 +100,7 @@ const normalize = (source: string) =>
+     .replace(/[\s_]+/g, "-");
+ const aliases: Readonly<Record<string, string>> = {
+   "claude-code": "claude",
++  "gemini-desktop": "gemini",
+   anthropic: "claude",
+   chatgpt: "openai",
+   codex: "openai",
+diff --git a/src/packages/protocol/locales/zh-Hans.json b/src/packages/protocol/locales/zh-Hans.json
+index 5821027b..a756a91d 100644
+--- a/src/packages/protocol/locales/zh-Hans.json
++++ b/src/packages/protocol/locales/zh-Hans.json
+@@ -655,7 +655,7 @@
+   "Messages fade every": "消息消失间隔",
+   "Quota alerts": "额度提醒",
+   "Cards when a quota runs low or resets, or an account gets resets.": "额度快用完、已重置，或账号新增重置时的卡片。",
+-  "Messages go to Claude Code, Codex, DeepSeek Harness, Cursor, TRAE, WorkBuddy, ZCode, Qoder, Kimi Code, Pi and OpenCode sessions only.": "只能发给 Claude Code、Codex、DeepSeek Harness、Cursor、TRAE、WorkBuddy、ZCode、Qoder、Kimi Code、Pi 和 OpenCode 会话。",
++  "Messages go to Claude Code, Codex, DeepSeek Harness, Cursor, TRAE, WorkBuddy, ZCode, Qoder, Kimi Code, Pi, OpenCode and Gemini Desktop sessions only.": "只能发给 Claude Code、Codex、DeepSeek Harness、Cursor、TRAE、WorkBuddy、ZCode、Qoder、Kimi Code、Pi、OpenCode 和 Gemini Desktop 会话。",
+   "Metered context": "计量上下文",
+   "MiniMax Code authentication file has an unsupported format.": "MiniMax Code 登录文件格式无法识别",
+   "MiniMax Code reports no active plan or credit balance for this account.": "MiniMax Code 当前没有可用的套餐或积分额度",
+@@ -2066,10 +2066,10 @@
+   "Agent HUD does not drive Antigravity CLI here": "Agent HUD 当前无法连接 Antigravity CLI。",
+   "A task is waiting for permission. Review the request in Gemini Desktop.": "有任务正在等待授权，请在 Gemini Desktop 中查看并处理。",
+   "To read usage and detect Task approvals, allow Agent HUD in System Settings → Privacy & Security → Accessibility, then refresh.": "如需读取额度和接收 Task 授权提醒，请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Agent HUD，然后刷新。",
+-  "Open Settings → Usage limits in Gemini Desktop and refresh again.": "请在英文版 Gemini Desktop 中打开 Settings → Usage limits，然后再次刷新。",
++  "Open Settings → Usage limits in Gemini Desktop and refresh again.": "请在 Gemini Desktop 中打开「设置 → 用量限额」（英文界面为 Settings → Usage limits），然后再次刷新。",
+   "Quota and Task approval alerts": "额度读取与 Task 授权提醒",
+   "Read quota and notify you when a visible Gemini Task asks for folder access. Session history and shortcuts work with this off.": "读取 Gemini 额度，并在窗口中出现 Task 文件夹授权请求时提醒你。关闭后仍可查看和跳转会话。",
+   "Allow Agent HUD in System Settings → Privacy & Security → Accessibility. Agent HUD checks automatically when you return.": "请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Agent HUD。返回这里时，Agent HUD 会自动检查权限。",
+-  "For quota, open Settings → Usage limits in Gemini in English, then refresh here. Review Task requests in Gemini.": "请在英文版 Gemini 中打开 Settings → Usage limits，然后在这里刷新额度。Task 授权请求请在 Gemini 中处理。",
++  "For quota, open Settings → Usage limits in Gemini in English, then refresh here. Review Task requests in Gemini.": "请在 Gemini 中打开「设置 → 用量限额」（英文界面为 Settings → Usage limits），然后在这里刷新额度。Task 授权请求请在 Gemini 中处理。",
+   "macOS grants Accessibility access to Agent HUD across apps. This feature reads Gemini’s Usage limits, uses Reload when you refresh, and checks for folder approval buttons. It does not read chat text or approve requests. Turning it off stops these checks. You can revoke access in System Settings.": "此功能需要 macOS 辅助功能权限。系统会允许 Agent HUD 读取和操作其他应用的界面，授权范围无法限定为 Gemini。此功能只读取 Gemini 的额度、在你刷新时点按 Reload，并检查文件夹授权按钮。它不会读取聊天正文或代你批准请求。关闭开关会停止这些操作，系统权限可在「系统设置」中撤销。"
+ }

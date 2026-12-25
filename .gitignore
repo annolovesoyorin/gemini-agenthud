@@ -1,0 +1,9 @@
+.DS_Store
+__pycache__/
+*.pyc
+bridge/outbox/
+bridge/inbox/
+bridge/archive/
+*.log
+poller_state.json
+auto_wake.paused

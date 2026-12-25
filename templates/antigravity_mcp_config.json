@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "agent-hud": {
+      "command": "/Applications/Agent HUD.app/Contents/MacOS/Agent HUD",
+      "args": [
+        "--mcp",
+        "--client=antigravity"
+      ]
+    }
+  }
+}

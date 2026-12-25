@@ -1,0 +1,75 @@
+{
+  "__comment_mcp_json": "放入 ~/.workbuddy/mcp.json",
+  "mcp.json": {
+    "mcpServers": {
+      "agent-hud": {
+        "command": "/Applications/Agent HUD.app/Contents/MacOS/Agent HUD",
+        "args": [
+          "--mcp",
+          "--client=workbuddy"
+        ]
+      }
+    }
+  },
+  "__comment_settings_hooks": "放入 ~/.workbuddy/settings.json 的 hooks 字段（或由 Agent HUD 设置页一键开启）",
+  "settings.json_hooks": {
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "command": "'/Applications/Agent HUD.app/Contents/MacOS/Agent HUD' --permission-hook workbuddy",
+            "timeout": 86400,
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "'/Applications/Agent HUD.app/Contents/MacOS/Agent HUD' --completion-hook workbuddy",
+            "timeout": 5,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "command": "'/Applications/Agent HUD.app/Contents/MacOS/Agent HUD' --completion-hook workbuddy",
+            "timeout": 5,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "'/Applications/Agent HUD.app/Contents/MacOS/Agent HUD' --call-note-hook workbuddy",
+            "timeout": 10,
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "'/Applications/Agent HUD.app/Contents/MacOS/Agent HUD' --call-note-hook workbuddy",
+            "timeout": 10,
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ]
+  }
+}

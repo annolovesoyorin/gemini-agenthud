@@ -1,0 +1,17 @@
+# DeepSeek Harness (DSH) ~/.dsh/cordis.patch.yml 接入参考
+# 推荐直接在 Agent HUD -> Settings 中打开 DeepSeek 开关，会自动生成带校验 ID 的 deepseek-plugin (.mjs) 并写入此文件：
+
+- insert:
+    - id: agent-hud-plugin
+      name: "~/Library/Application Support/app.agenthud.mac/deepseek-plugin/agent-hud.mjs"
+      config:
+        channel: "~/Library/Application Support/app.agenthud.mac/deepseek-channel"
+
+- insert:
+    - id: agent-hud
+      name: "@deepseek-ai/dsh-mcp-client"
+      config:
+        serverName: agent-hud
+        transport: stdio
+        command: "/Applications/Agent HUD.app/Contents/MacOS/Agent HUD"
+        args: ["--mcp", "--client=deepseek"]
